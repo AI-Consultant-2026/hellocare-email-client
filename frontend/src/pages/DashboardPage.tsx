@@ -59,6 +59,11 @@ export function DashboardPage() {
                   <td className="py-2">{c.originalFilename}</td>
                   <td className="py-2">
                     <StatusBadge status={c.status} />
+                    {c.status === "draft" && c.scheduledAt && (
+                      <div className="mt-1 text-xs text-navy/60">
+                        Scheduled {new Date(c.scheduledAt).toLocaleString("en-GB", { dateStyle: "medium", timeStyle: "short" })}
+                      </div>
+                    )}
                   </td>
                   <td className="py-2">{c.validRecipients}</td>
                   <td className="py-2">{c.sentCount}</td>

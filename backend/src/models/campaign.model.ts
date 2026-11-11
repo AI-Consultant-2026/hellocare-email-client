@@ -22,6 +22,8 @@ export interface CampaignAttributes {
   failedCount: number;
   skippedCount: number;
   confirmedAt: Date | null;
+  scheduledAt: Date | null;
+  scheduledBy: string | null;
   createdAt?: Date;
   updatedAt?: Date;
 }
@@ -38,6 +40,8 @@ export type CampaignCreationAttributes = Optional<
   | "failedCount"
   | "skippedCount"
   | "confirmedAt"
+  | "scheduledAt"
+  | "scheduledBy"
   | "createdAt"
   | "updatedAt"
 >;
@@ -59,6 +63,8 @@ export class Campaign extends Model<CampaignAttributes, CampaignCreationAttribut
   declare failedCount: number;
   declare skippedCount: number;
   declare confirmedAt: Date | null;
+  declare scheduledAt: Date | null;
+  declare scheduledBy: string | null;
   declare readonly createdAt: Date;
   declare readonly updatedAt: Date;
 
@@ -86,6 +92,8 @@ export function initCampaignModel(sequelize: Sequelize) {
       failedCount: { type: DataTypes.INTEGER, allowNull: false, defaultValue: 0, field: "failed_count" },
       skippedCount: { type: DataTypes.INTEGER, allowNull: false, defaultValue: 0, field: "skipped_count" },
       confirmedAt: { type: DataTypes.DATE, allowNull: true, field: "confirmed_at" },
+      scheduledAt: { type: DataTypes.DATE, allowNull: true, field: "scheduled_at" },
+      scheduledBy: { type: DataTypes.UUID, allowNull: true, field: "scheduled_by" },
     },
     { sequelize, modelName: "Campaign", tableName: "campaigns", underscored: true, timestamps: true },
   );

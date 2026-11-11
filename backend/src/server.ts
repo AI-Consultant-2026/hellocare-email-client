@@ -1,7 +1,7 @@
 import { createApp } from "./app";
 import { config } from "./config";
 import { sequelize } from "./models";
-import { resumeInterruptedCampaigns } from "./services/campaign.service";
+import { resumeInterruptedCampaigns, startScheduler } from "./services/campaign.service";
 import { logger } from "./utils/logger";
 
 const app = createApp();
@@ -18,6 +18,8 @@ async function start() {
     resumeInterruptedCampaigns().catch((err) => {
       logger.error("Failed to resume interrupted campaigns on startup", err);
     });
+    // Sends scheduled campaigns when their time comes (checks every 30 seconds).
+    startScheduler();
   }
 
   function shutdown(signal: string) {

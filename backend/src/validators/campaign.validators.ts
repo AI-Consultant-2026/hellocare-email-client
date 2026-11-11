@@ -36,3 +36,8 @@ export const sendTestEmailSchema = z.object({
 export const attachmentIdSchema = z.object({
   params: z.object({ id: z.string().uuid(), attachmentId: z.string().uuid() }),
 });
+
+export const scheduleSchema = z.object({
+  params: z.object({ id: z.string().uuid() }),
+  body: z.object({ sendAt: z.string().datetime({ offset: true }) }),
+});

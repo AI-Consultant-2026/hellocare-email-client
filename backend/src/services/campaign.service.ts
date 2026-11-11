@@ -361,6 +361,16 @@ export async function sendTestEmail(
 }
 
 export async function confirmSend(campaignId: string, userId: string, ipAddress: string | null): Promise<void> {
+  await startSend(campaignId, userId, ipAddress, "campaign_send_confirmed");
+}
+
+// Shared by a manual "Confirm and send" and by the scheduler when a scheduled time arrives.
+async function startSend(
+  campaignId: string,
+  userId: string | null,
+  ipAddress: string | null,
+  auditAction: "campaign_send_confirmed" | "scheduled_send_started",
+): Promise<void> {
   const campaign = await Campaign.findByPk(campaignId);
   if (!campaign) throw ApiError.notFound("Campaign not found.");
   requireComposeComplete(campaign);
@@ -376,7 +386,7 @@ export async function confirmSend(campaignId: string, userId: string, ipAddress:
   // only the request that actually flips draft -> sending wins; any other concurrent
   // request sees affectedCount 0 and is rejected outright.
   const [affectedCount] = await Campaign.update(
-    { status: "sending", confirmedAt: new Date() },
+    { status: "sending", confirmedAt: new Date(), scheduledAt: null },
     { where: { id: campaignId, status: "draft" } },
   );
   if (affectedCount === 0) {
@@ -392,7 +402,7 @@ export async function confirmSend(campaignId: string, userId: string, ipAddress:
     { where: { campaignId, isSelected: false, status: "pending" } },
   );
 
-  await recordAudit("campaign_send_confirmed", userId, { campaignId, recipientCount: selectedCount, fromAccountKey: campaign.fromAccountKey, subject: campaign.subject }, ipAddress);
+  await recordAudit(auditAction, userId, { campaignId, recipientCount: selectedCount, fromAccountKey: campaign.fromAccountKey, subject: campaign.subject }, ipAddress);
 
   processCampaignSend(campaignId).catch((err) => {
     logger.error(`Campaign ${campaignId} processing crashed`, err);
@@ -469,4 +479,94 @@ export async function resumeInterruptedCampaigns(): Promise<void> {
       logger.error(`Failed to resume campaign ${campaign.id}`, err);
     });
   }
+}
+
+// ---- Scheduled sending ----------------------------------------------------------------
+// A schedule is only a stored time on a draft campaign. Everything a manual send checks
+// (sender + content filled in, at least one selected recipient, unsubscribes re-checked
+// per recipient) is checked again when the time arrives, so a campaign edited after it
+// was scheduled is sent exactly as it then stands.
+const MAX_SCHEDULE_AHEAD_MS = 400 * 24 * 60 * 60 * 1000;
+
+export async function scheduleCampaign(
+  campaignId: string,
+  sendAt: Date,
+  userId: string,
+  ipAddress: string | null,
+): Promise<Campaign> {
+  const campaign = await Campaign.findByPk(campaignId);
+  if (!campaign) throw ApiError.notFound("Campaign not found.");
+  if (campaign.status !== "draft") throw ApiError.conflict("Only a draft campaign can be scheduled.");
+  requireComposeComplete(campaign);
+  const now = Date.now();
+  if (Number.isNaN(sendAt.getTime()) || sendAt.getTime() <= now + 60_000) {
+    throw ApiError.badRequest("Choose a send time at least a minute in the future.");
+  }
+  if (sendAt.getTime() > now + MAX_SCHEDULE_AHEAD_MS) {
+    throw ApiError.badRequest("A send can be scheduled at most about a year ahead.");
+  }
+  const selectedCount = await CampaignRecipient.count({
+    where: { campaignId, isSelected: true, status: { [Op.in]: ["pending", "duplicate"] } },
+  });
+  if (selectedCount === 0) throw ApiError.badRequest("No recipients are selected to send to.");
+
+  campaign.scheduledAt = sendAt;
+  campaign.scheduledBy = userId;
+  await campaign.save();
+  await recordAudit("campaign_scheduled", userId, { campaignId, sendAt: sendAt.toISOString(), recipientCount: selectedCount }, ipAddress);
+  return campaign;
+}
+
+export async function unscheduleCampaign(campaignId: string, userId: string, ipAddress: string | null): Promise<Campaign> {
+  const campaign = await Campaign.findByPk(campaignId);
+  if (!campaign) throw ApiError.notFound("Campaign not found.");
+  if (campaign.status !== "draft") throw ApiError.conflict("This campaign has already started sending.");
+  const was = campaign.scheduledAt;
+  campaign.scheduledAt = null;
+  campaign.scheduledBy = null;
+  await campaign.save();
+  await recordAudit("campaign_unscheduled", userId, { campaignId, was: was ? was.toISOString() : null }, ipAddress);
+  return campaign;
+}
+
+// One pass: start every draft whose scheduled time has passed. A campaign that can't be
+// sent (e.g. its recipients were all removed) has its schedule cleared and the reason
+// audited, so it is never retried in a loop every minute.
+export async function runDueScheduledCampaigns(now: Date = new Date()): Promise<number> {
+  const due = await Campaign.findAll({
+    where: { status: "draft", scheduledAt: { [Op.ne]: null, [Op.lte]: now } },
+    order: [["scheduledAt", "ASC"]],
+  });
+  let started = 0;
+  for (const campaign of due) {
+    try {
+      await startSend(campaign.id, campaign.scheduledBy, null, "scheduled_send_started");
+      started++;
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : "Unknown error";
+      logger.error(`Scheduled send of campaign ${campaign.id} could not start: ${reason}`);
+      await Campaign.update({ scheduledAt: null }, { where: { id: campaign.id, status: "draft" } });
+      await recordAudit("scheduled_send_failed", campaign.scheduledBy, { campaignId: campaign.id, reason });
+    }
+  }
+  return started;
+}
+
+const SCHEDULER_INTERVAL_MS = 30_000;
+export function startScheduler(): () => void {
+  let running = false;
+  const tick = async () => {
+    if (running) return;
+    running = true;
+    try {
+      await runDueScheduledCampaigns();
+    } catch (err) {
+      logger.error("Scheduler pass failed", err);
+    } finally {
+      running = false;
+    }
+  };
+  const handle = setInterval(tick, SCHEDULER_INTERVAL_MS);
+  void tick();
+  return () => clearInterval(handle);
 }

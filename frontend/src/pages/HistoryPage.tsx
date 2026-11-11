@@ -55,6 +55,11 @@ export function HistoryPage() {
                   <td className="max-w-[180px] truncate py-2">{c.subject ?? "—"}</td>
                   <td className="py-2">
                     <StatusBadge status={c.status} />
+                    {c.status === "draft" && c.scheduledAt && (
+                      <div className="mt-1 text-xs text-navy/60">
+                        Scheduled {new Date(c.scheduledAt).toLocaleString("en-GB", { dateStyle: "medium", timeStyle: "short" })}
+                      </div>
+                    )}
                   </td>
                   <td className="py-2">
                     {c.sentCount} / {c.failedCount}

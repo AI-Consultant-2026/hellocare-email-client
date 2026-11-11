@@ -10,6 +10,7 @@ import {
   composeSchema,
   previewSchema,
   removeRecipientSchema,
+  scheduleSchema,
   sendTestEmailSchema,
   toggleRecipientSchema,
 } from "../validators/campaign.validators";
@@ -45,6 +46,9 @@ router.post(
   validate(campaignIdSchema),
   campaignController.confirmSend,
 );
+
+router.put("/:id/schedule", validate(scheduleSchema), campaignController.schedule);
+router.delete("/:id/schedule", validate(campaignIdSchema), campaignController.unschedule);
 
 router.post(
   "/:id/attachments",

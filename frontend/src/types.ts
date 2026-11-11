@@ -39,6 +39,7 @@ export interface Campaign {
   sentCount: number;
   failedCount: number;
   skippedCount: number;
+  scheduledAt?: string | null;
   createdAt: string;
   creator?: { name: string; email: string };
   recipients?: CampaignRecipient[];

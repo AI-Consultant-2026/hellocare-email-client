@@ -54,6 +54,21 @@ export const confirmSend = asyncHandler(async (req: Request, res: Response) => {
   res.status(202).json({ status: "sending" });
 });
 
+export const schedule = asyncHandler(async (req: Request, res: Response) => {
+  const campaign = await campaignService.scheduleCampaign(
+    req.params.id as string,
+    new Date(req.body.sendAt as string),
+    req.user!.id,
+    req.ip ?? null,
+  );
+  res.json({ scheduledAt: campaign.scheduledAt });
+});
+
+export const unschedule = asyncHandler(async (req: Request, res: Response) => {
+  await campaignService.unscheduleCampaign(req.params.id as string, req.user!.id, req.ip ?? null);
+  res.json({ scheduledAt: null });
+});
+
 export const remove = asyncHandler(async (req: Request, res: Response) => {
   await campaignService.deleteCampaign(req.params.id as string, req.user!.id, req.ip ?? null);
   res.status(204).end();
