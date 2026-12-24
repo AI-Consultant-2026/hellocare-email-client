@@ -12,6 +12,7 @@ import { logger } from "../utils/logger";
 import { recordAudit } from "./auditLog.service";
 import { findUnsubscribed, unsubscribeUrlFor } from "./unsubscribe.service";
 import { addUnsubscribeFooter } from "../utils/unsubscribe";
+import { addSignature, signatureFor } from "../utils/signatures";
 
 const SEND_CONCURRENCY = 4;
 
@@ -288,17 +289,18 @@ export interface RenderedEmail {
 }
 
 export function renderEmailForRecipient(
-  campaign: { subject: string; htmlBody: string; textBody: string },
+  campaign: { subject: string; htmlBody: string; textBody: string; fromAccountKey?: SenderAccountKey | null },
   recipient: { email: string; firstName: string; lastName: string; company: string; extraFields: Record<string, string> },
 ): RenderedEmail {
   const fields = toFields(recipient);
-  // Every campaign email ends with an unsubscribe link (2026-09-26); the footer isn't
-  // editable from Compose.
-  const withFooter = addUnsubscribeFooter(
+  // The sender's signature (info@ since 2026-12-24) follows the message, then every
+  // campaign email ends with an unsubscribe link (2026-09-26). Neither is editable from Compose.
+  const signed = addSignature(
     mergeHtml(formatEmailHtml(campaign.htmlBody), fields),
     mergePlainText(campaign.textBody, fields),
-    unsubscribeUrlFor(recipient.email),
+    signatureFor(campaign.fromAccountKey),
   );
+  const withFooter = addUnsubscribeFooter(signed.html, signed.text, unsubscribeUrlFor(recipient.email));
   return {
     to: recipient.email,
     subject: mergePlainText(campaign.subject, fields),
@@ -444,7 +446,7 @@ export async function processCampaignSend(campaignId: string): Promise<void> {
       recipient.status = "sending";
       await recipient.save();
       try {
-        const rendered = renderEmailForRecipient({ subject, htmlBody, textBody }, recipient);
+        const rendered = renderEmailForRecipient({ subject, htmlBody, textBody, fromAccountKey }, recipient);
         await sendAs(fromAccountKey, { to: rendered.to, subject: rendered.subject, html: rendered.html, text: rendered.text, headers: rendered.headers, attachments });
         recipient.status = "sent";
         recipient.sentAt = new Date();
