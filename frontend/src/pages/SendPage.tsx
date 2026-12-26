@@ -170,6 +170,12 @@ export function SendPage() {
             <StatTile label="Skipped" value={campaign.skippedCount} />
           </div>
           {campaign.status === "sending" && (
+            <p className="mt-3 text-sm text-navy/70">
+              Emails go out one at a time, about 30 seconds apart (80 emails take around 40 minutes).
+              You can close this page; sending carries on.
+            </p>
+          )}
+          {campaign.status === "sending" && (
             <div className="mt-4 h-2 w-full overflow-hidden rounded bg-navy/10">
               <div
                 className="h-full bg-gold transition-all"

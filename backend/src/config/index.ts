@@ -57,6 +57,8 @@ export const config = {
     host: process.env.SMTP_HOST || "",
     port: Number(process.env.SMTP_PORT) || 465,
     secure: (process.env.SMTP_SECURE ?? "true") !== "false",
+    // Gap between campaign emails, across all campaigns: 30 seconds = at most 120 an hour.
+    sendIntervalMs: (Number(process.env.SEND_INTERVAL_SECONDS) || 30) * 1000,
   },
 
   rateLimit: {

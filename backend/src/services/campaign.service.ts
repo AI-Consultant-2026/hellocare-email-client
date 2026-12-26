@@ -1,11 +1,12 @@
 import { Op } from "sequelize";
-import { SenderAccountKey } from "../config";
-import { Campaign, CampaignAttachment, CampaignRecipient, User } from "../models";
+import { config, SenderAccountKey } from "../config";
+import { Campaign, CampaignAttachment, CampaignRecipient, sequelize, User } from "../models";
 import { ApiError } from "../utils/ApiError";
 import { isValidEmail, parseClientListCsv } from "../utils/csvParser";
 import { formatEmailHtml } from "../utils/emailFormat";
 import { mergeHtml, mergePlainText, PersonalizationFields } from "../utils/personalize";
 import { sendAs } from "../utils/mailer";
+import { createPacer } from "../utils/sendPacer";
 import { MAX_TOTAL_ATTACHMENT_BYTES, toNodemailerAttachments } from "../utils/attachments";
 import { RecipientStatus } from "../models/campaignRecipient.model";
 import { logger } from "../utils/logger";
@@ -14,7 +15,7 @@ import { findUnsubscribed, unsubscribeUrlFor } from "./unsubscribe.service";
 import { addUnsubscribeFooter } from "../utils/unsubscribe";
 import { addSignature, signatureFor } from "../utils/signatures";
 
-const SEND_CONCURRENCY = 4;
+const waitForSendSlot = createPacer(config.smtp.sendIntervalMs);
 
 export interface UploadSummary {
   campaignId: string;
@@ -387,22 +388,25 @@ async function startSend(
   // Atomic guard against a double-click or a duplicate submission from a page refresh:
   // only the request that actually flips draft -> sending wins; any other concurrent
   // request sees affectedCount 0 and is rejected outright.
-  const [affectedCount] = await Campaign.update(
-    { status: "sending", confirmedAt: new Date(), scheduledAt: null },
-    { where: { id: campaignId, status: "draft" } },
-  );
-  if (affectedCount === 0) {
-    throw ApiError.conflict("This campaign has already been sent or is currently sending.");
-  }
-
-  await CampaignRecipient.update(
-    { status: "queued" },
-    { where: { campaignId, isSelected: true, status: { [Op.in]: ["pending", "duplicate"] } } },
-  );
-  await CampaignRecipient.update(
-    { status: "skipped" },
-    { where: { campaignId, isSelected: false, status: "pending" } },
-  );
+  // One transaction, so the scheduler can never see a "sending" campaign with nothing
+  // queued yet and mark it completed.
+  await sequelize.transaction(async (transaction) => {
+    const [affectedCount] = await Campaign.update(
+      { status: "sending", confirmedAt: new Date(), scheduledAt: null },
+      { where: { id: campaignId, status: "draft" }, transaction },
+    );
+    if (affectedCount === 0) {
+      throw ApiError.conflict("This campaign has already been sent or is currently sending.");
+    }
+    await CampaignRecipient.update(
+      { status: "queued" },
+      { where: { campaignId, isSelected: true, status: { [Op.in]: ["pending", "duplicate"] } }, transaction },
+    );
+    await CampaignRecipient.update(
+      { status: "skipped" },
+      { where: { campaignId, isSelected: false, status: "pending" }, transaction },
+    );
+  });
 
   await recordAudit(auditAction, userId, { campaignId, recipientCount: selectedCount, fromAccountKey: campaign.fromAccountKey, subject: campaign.subject }, ipAddress);
 
@@ -411,71 +415,110 @@ async function startSend(
   });
 }
 
+// Campaigns this process is currently working through.
+const activeCampaigns = new Set<string>();
+let stopping = false;
+
+// On shutdown, finish the email in hand but start no more; the replacement process
+// carries on with whatever is still queued.
+export function stopSending(): void {
+  stopping = true;
+}
+
+// An email still marked "sending" after this long belongs to a process that died mid-send.
+const ABANDONED_SEND_MS = 5 * 60 * 1000;
+
 // Deliberately not awaited by confirmSend/resumeInterruptedCampaigns -- the HTTP request
 // returns immediately with status "sending" and the frontend polls GET /campaigns/:id
 // for progress. There's no separate job queue (no Redis/Bull) here; this in-process
-// worker pool is the pragmatic equivalent for a client list of a few thousand at most.
-export async function processCampaignSend(campaignId: string): Promise<void> {
+// loop is the pragmatic equivalent for a client list of a few thousand at most.
+//
+// Emails go out one at a time, spaced by the shared pacer. A batch of 80 takes about 40
+// minutes, so a deploy can easily land in the middle and leave two processes briefly
+// running: each recipient is therefore claimed atomically, so only one process sends it.
+export async function processCampaignSend(
+  campaignId: string,
+  waitForTurn: () => Promise<void> = waitForSendSlot,
+): Promise<void> {
+  if (activeCampaigns.has(campaignId)) return;
+  activeCampaigns.add(campaignId);
+  try {
+    await sendQueuedRecipients(campaignId, waitForTurn);
+  } finally {
+    activeCampaigns.delete(campaignId);
+  }
+}
+
+async function sendQueuedRecipients(campaignId: string, waitForTurn: () => Promise<void>): Promise<void> {
   const campaign = await Campaign.findByPk(campaignId);
   if (!campaign) return;
   requireComposeComplete(campaign);
   const { fromAccountKey, subject, htmlBody, textBody } = campaign;
 
+  await CampaignRecipient.update(
+    { status: "queued" },
+    { where: { campaignId, status: "sending", updatedAt: { [Op.lt]: new Date(Date.now() - ABANDONED_SEND_MS) } } },
+  );
   const recipients = await CampaignRecipient.findAll({
-    where: { campaignId, status: { [Op.in]: ["queued", "sending"] } },
+    where: { campaignId, status: "queued" },
     order: [["rowNumber", "ASC"]],
   });
   // Fetched once per campaign send, not once per recipient -- the same attached file(s)
   // go out with every copy.
   const attachments = await getAttachmentsForSending(campaignId);
 
-  // Re-checked at send time: someone may have unsubscribed after the list was uploaded.
-  const unsubscribed = await findUnsubscribed(recipients.map((r) => r.email));
-
-  let cursor = 0;
-  async function worker() {
-    for (;;) {
-      const recipient = recipients[cursor++];
-      if (!recipient) return;
-      if (unsubscribed.has(recipient.email.toLowerCase())) {
-        recipient.status = "unsubscribed";
-        recipient.errorMessage = "Not sent: this address has unsubscribed from HelloCare emails.";
-        await recipient.save();
-        continue;
-      }
-      recipient.status = "sending";
-      await recipient.save();
-      try {
-        const rendered = renderEmailForRecipient({ subject, htmlBody, textBody, fromAccountKey }, recipient);
-        await sendAs(fromAccountKey, { to: rendered.to, subject: rendered.subject, html: rendered.html, text: rendered.text, headers: rendered.headers, attachments });
-        recipient.status = "sent";
-        recipient.sentAt = new Date();
-        recipient.errorMessage = null;
-        await recipient.save();
-        await Campaign.increment("sentCount", { where: { id: campaignId } });
-      } catch (err) {
-        // One recipient failing must never stop the rest of the batch.
-        recipient.status = "failed";
-        recipient.errorMessage = err instanceof Error ? err.message : "Failed to send this email.";
-        await recipient.save();
-        await Campaign.increment("failedCount", { where: { id: campaignId } });
-        logger.error(`Failed to send campaign ${campaignId} email to ${recipient.email}`, err);
-      }
+  for (const recipient of recipients) {
+    // Checked per email: someone may unsubscribe while the batch is still going out.
+    if ((await findUnsubscribed([recipient.email])).has(recipient.email.toLowerCase())) {
+      await CampaignRecipient.update(
+        { status: "unsubscribed", errorMessage: "Not sent: this address has unsubscribed from HelloCare emails." },
+        { where: { id: recipient.id, status: "queued" } },
+      );
+      continue;
+    }
+    await waitForTurn();
+    if (stopping) return;
+    const [claimed] = await CampaignRecipient.update(
+      { status: "sending" },
+      { where: { id: recipient.id, status: "queued" } },
+    );
+    if (claimed === 0) continue;
+    try {
+      const rendered = renderEmailForRecipient({ subject, htmlBody, textBody, fromAccountKey }, recipient);
+      await sendAs(fromAccountKey, { to: rendered.to, subject: rendered.subject, html: rendered.html, text: rendered.text, headers: rendered.headers, attachments });
+      await CampaignRecipient.update(
+        { status: "sent", sentAt: new Date(), errorMessage: null },
+        { where: { id: recipient.id } },
+      );
+      await Campaign.increment("sentCount", { where: { id: campaignId } });
+    } catch (err) {
+      // One recipient failing must never stop the rest of the batch.
+      await CampaignRecipient.update(
+        { status: "failed", errorMessage: err instanceof Error ? err.message : "Failed to send this email." },
+        { where: { id: recipient.id } },
+      );
+      await Campaign.increment("failedCount", { where: { id: campaignId } });
+      logger.error(`Failed to send campaign ${campaignId} email to ${recipient.email}`, err);
     }
   }
 
-  await Promise.all(Array.from({ length: SEND_CONCURRENCY }, worker));
-
+  // Another process may still have an email in hand; the scheduler finishes up later.
+  const unfinished = await CampaignRecipient.count({
+    where: { campaignId, status: { [Op.in]: ["queued", "sending"] } },
+  });
+  if (unfinished > 0) return;
   const skippedCount = await CampaignRecipient.count({ where: { campaignId, status: "skipped" } });
   await Campaign.update({ status: "completed", skippedCount }, { where: { id: campaignId } });
 }
 
-// Called once at server boot. A send that was in progress when the process last stopped
-// otherwise leaves its campaign stuck on "sending" forever with recipients stranded in
-// "queued"/"sending" -- this re-picks up exactly those rows.
+// Called at server boot and on every scheduler pass. A send that was in progress when a
+// process stopped otherwise leaves its campaign stuck on "sending" forever with
+// recipients stranded -- this picks those up. Campaigns already running here are skipped.
 export async function resumeInterruptedCampaigns(): Promise<void> {
-  const stuck = await Campaign.findAll({ where: { status: "sending" } });
-  for (const campaign of stuck) {
+  if (stopping) return;
+  const unfinished = await Campaign.findAll({ where: { status: "sending" } });
+  for (const campaign of unfinished) {
+    if (activeCampaigns.has(campaign.id)) continue;
     logger.info(`Resuming interrupted campaign ${campaign.id}`);
     processCampaignSend(campaign.id).catch((err) => {
       logger.error(`Failed to resume campaign ${campaign.id}`, err);
@@ -558,9 +601,10 @@ const SCHEDULER_INTERVAL_MS = 30_000;
 export function startScheduler(): () => void {
   let running = false;
   const tick = async () => {
-    if (running) return;
+    if (running || stopping) return;
     running = true;
     try {
+      await resumeInterruptedCampaigns();
       await runDueScheduledCampaigns();
     } catch (err) {
       logger.error("Scheduler pass failed", err);

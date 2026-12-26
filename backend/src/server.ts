@@ -1,7 +1,7 @@
 import { createApp } from "./app";
 import { config } from "./config";
 import { sequelize } from "./models";
-import { resumeInterruptedCampaigns, startScheduler } from "./services/campaign.service";
+import { resumeInterruptedCampaigns, startScheduler, stopSending } from "./services/campaign.service";
 import { logger } from "./utils/logger";
 
 const app = createApp();
@@ -24,6 +24,7 @@ async function start() {
 
   function shutdown(signal: string) {
     logger.info(`Received ${signal}, shutting down gracefully`);
+    stopSending();
     server.close(() => process.exit(0));
   }
   process.on("SIGTERM", () => shutdown("SIGTERM"));

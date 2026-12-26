@@ -1,4 +1,5 @@
 import nodemailer, { Transporter } from "nodemailer";
+import SMTPPool from "nodemailer/lib/smtp-pool";
 import { config, getSenderPassword, SENDER_ACCOUNTS, SenderAccountKey } from "../config";
 import { NodemailerAttachment } from "./attachments";
 
@@ -26,17 +27,24 @@ function getTransporter(accountKey: SenderAccountKey): Transporter {
   const account = SENDER_ACCOUNTS.find((a) => a.key === accountKey);
   if (!account) throw new Error(`Unknown sender account: ${accountKey}`);
 
-  transporter = nodemailer.createTransport({
+  const options: SMTPPool.Options & { maxRequeues: number } = {
     host: config.smtp.host,
     port: config.smtp.port,
     secure: config.smtp.secure,
     auth: { user: account.email, pass: getSenderPassword(accountKey) },
+    // Log in once and reuse that connection, rather than a new login for every email.
+    pool: true,
+    maxConnections: 1,
+    maxMessages: 100,
+    maxRequeues: 1,
     // No default timeout in nodemailer -- an unreachable/misconfigured host would
     // otherwise hang the socket forever instead of failing the send.
     connectionTimeout: 15_000,
     greetingTimeout: 15_000,
-    socketTimeout: 15_000,
-  });
+    // Must be longer than the gap between emails, or the connection closes in between.
+    socketTimeout: config.smtp.sendIntervalMs + 30_000,
+  };
+  transporter = nodemailer.createTransport(options);
   transporters.set(accountKey, transporter);
   return transporter;
 }
