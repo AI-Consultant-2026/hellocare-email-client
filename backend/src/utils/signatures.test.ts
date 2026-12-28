@@ -5,7 +5,7 @@ describe("signatures", () => {
     const sig = signatureFor("info");
     expect(sig).not.toBeNull();
     expect(sig!.html).toContain("trustpilot.com/evaluate/hellocareconsulting.com");
-    expect(sig!.html).toContain("UJpBV1VtCmQ");
+    expect(sig!.html).toContain("98rv8VO4tTg");
     expect(sig!.html).not.toContain("subject=Unsubscribe");
     expect(sig!.text).toContain("07508 823495");
   });
